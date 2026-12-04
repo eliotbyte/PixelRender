@@ -13,6 +13,8 @@ struct Triangle
 	float4 w0, w1, w2;
 	float tile;
 	float objectIndex;   // номер объекта (рендерера): у каждого свой материал квадов
+	float3 n0, n1, n2;   // нормали вершин (мир) — освещение по вершинам в квадах (PixelRenderEdges.shader)
+	float3 color0;       // цвет первой вершины (как nointerpolation в источнике) — _VertexTint в квадах
 };
 
 struct EdgeCell

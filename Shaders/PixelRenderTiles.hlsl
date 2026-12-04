@@ -89,4 +89,17 @@ bool TileCellCenter(int tile, float2 cell, float3 planePoint, float3 planeNormal
 	return TileCellPoint(tile, cell, 0.5, planePoint, planeNormal, center);
 }
 
+// Отладка «faces» (_PixelRenderDebugFaces): оттенок серого по плоскости грани — одинаковый в источнике и в квадах
+// на рёбрах (номер треугольника у них разный: SV_PrimitiveID внутри draw call против номера в общем буфере).
+float PixelFaceShade(float3 normal, float3 pointOnPlane, float3 camera)
+{
+	float3 n = normalize(normal);
+	n = dot(n, camera - pointOnPlane) < 0.0 ? -n : n;
+	int3 qn = int3(round(n * 40.0));
+	int qd = int(round(dot(n, pointOnPlane) * 8.0));
+	uint h = uint(qn.x) * 73856093u ^ uint(qn.y) * 19349663u ^ uint(qn.z) * 83492791u ^ uint(qd) * 2654435761u;
+	h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15;
+	return 0.15 + 0.85 * float((h >> 8) & 255u) / 255.0;
+}
+
 #endif

@@ -47,6 +47,9 @@ namespace EliotByte.PixelRender
 		[Tooltip("Сдвиг квада на ребре к камере (доля расстояния) — чтобы он лёг поверх разреза.")]
 		[Range(0f, 0.05f)] public float EdgeBias = 0.02f;
 
+		[Tooltip("Углы квада на ребре — на плоскости его треугольника (форма клетки та же, что у сборки), глубина — постоянная, как у билборда. Выключено — старый билборд параллельно экрану: в движении его край расходится с клеткой сборки, и на рёбрах полигонов клетка мигает цветом соседнего треугольника.")]
+		public bool EdgePlaneCorners = true;
+
 		[Header("Resolve")]
 		[Tooltip("Допуск глубины (доля) при проверке «центр клетки не за силуэтом».")]
 		[Range(0.005f, 0.2f)] public float DepthTolerance = 0.03f;
@@ -95,6 +98,9 @@ namespace EliotByte.PixelRender
 			public bool Baked;
 			public float Error;
 			public readonly List<TileSample> Samples = new();
+			// Границы треугольников тайла — понять, виден ли тайл, когда ни один его сэмпл не на экране.
+			public Bounds Bounds;
+			public bool HasBounds;
 		}
 
 		private Tile[] _tiles = Array.Empty<Tile>();
@@ -113,7 +119,7 @@ namespace EliotByte.PixelRender
 
 		// Квады на рёбрах полигонов.
 		private const int MaxEdgeCells = 131072;
-		private const int TriangleStride = 29 * 4, EdgeCellStride = 24 * 4;
+		private const int TriangleFloats = 41, TriangleStride = TriangleFloats * 4, EdgeCellStride = 24 * 4;
 		private ComputeBuffer _triangleBuffer, _edgeCellBuffer, _edgeCountBuffer;
 		private int _triangleCount;
 		private int _edgesStamp = -1;
@@ -152,6 +158,7 @@ namespace EliotByte.PixelRender
 		private static readonly int EdgeObjectId = Shader.PropertyToID("_EdgeObject");
 		private static readonly int NoEdgesId = Shader.PropertyToID("_PixelRenderNoEdges");
 		private static readonly int EdgeCellsId = Shader.PropertyToID("_PixelRenderEdgeCells");
+		private static readonly int TrianglesId = Shader.PropertyToID("_PixelRenderTriangles");
 		private static readonly int EdgeCountId = Shader.PropertyToID("_PixelRenderEdgeCount");
 		private static readonly int EdgeParamsId = Shader.PropertyToID("_PixelRenderEdgeParams");
 		private static readonly int TileStampId = Shader.PropertyToID("_PixelRenderTileStamp");
@@ -338,6 +345,9 @@ namespace EliotByte.PixelRender
 		// ------------------------------------------------------------------ обычный рендер в низком разрешении
 
 		private bool _plainActive;
+
+		/// <summary>Сейчас обычный рендер в уменьшенном разрешении (пиксель текстуры камеры = клетка).</summary>
+		public bool PlainActive => _plainActive;
 		private RenderTexture _plainRT;
 		private Camera _present;
 
@@ -476,6 +486,7 @@ namespace EliotByte.PixelRender
 			_source.depth = _camera.depth - 1f;
 			_source.targetTexture = _sourceRT;
 			_source.aspect = width / (float)height;
+			SyncSourceShadows();
 
 			Matrix4x4 screenMatrix = _camera.projectionMatrix * _camera.worldToCameraMatrix;
 
@@ -495,6 +506,36 @@ namespace EliotByte.PixelRender
 			_quadBlock.SetVector(GridId, new Vector4(0f, 0f, _surfaceCell, 1f));
 			_quadRenderer.SetPropertyBlock(_quadBlock);
 			_quadObject.SetActive(!DebugHideResolve);
+		}
+
+		/// <summary>
+		/// Карту теней URP строит каждая камера сама, из объектов, которые она отбирает. Камера источника с маской «только слой
+		/// пикселей» не видела теней от остального (деревья на слое 0): клетки внутри треугольников были без тени, а квады на
+		/// рёбрах (их рисует игровая камера) — с тенью, и тень распадалась на сетку рёбер. Поэтому, если в конвейере есть
+		/// рендерер, рисующий только слой пикселей (Opaque и Transparent Layer Mask = слой <see cref="Layer"/>), источник
+		/// рендерится им и отбирает всё, что видит игровая камера: тени у обеих камер одни и те же, а рисуется по-прежнему
+		/// только слой пикселей. Без такого рендерера — как раньше.
+		/// </summary>
+		private void SyncSourceShadows()
+		{
+			int index = FindSourceRenderer();
+			var data = _source.GetUniversalAdditionalCameraData();
+			data.SetRenderer(index);
+			_source.cullingMask = index >= 0 ? _camera.cullingMask | (1 << Layer) : 1 << Layer;
+		}
+
+		private static int FindSourceRenderer()
+		{
+			if (GraphicsSettings.currentRenderPipeline is not UniversalRenderPipelineAsset asset)
+				return -1;
+
+			var list = asset.rendererDataList;
+
+			for (int i = 0; i < list.Length; i++)
+				if (list[i] is UniversalRendererData data && data.opaqueLayerMask == 1 << Layer && data.transparentLayerMask == 1 << Layer)
+					return i;
+
+			return -1;
 		}
 
 		/// <summary>Отрендерить источник сразу (для тестов вне Play: камера рендерится вручную).</summary>
@@ -578,6 +619,10 @@ namespace EliotByte.PixelRender
 			}
 
 			_tileOrigin = new Vector2(bounds.min.x, bounds.min.z);
+			// Номер тайла хранится в half вместе с уровнем наложения (PixelRenderTiles.hlsl): тайлов должно быть < 1023.
+			// Большая сцена (район) — тайлы крупнее, иначе всё за 1022-м тайлом не рисуется.
+			while (Mathf.CeilToInt(bounds.size.x / _tileSize) * Mathf.CeilToInt(bounds.size.z / _tileSize) > 1022)
+				_tileSize *= 1.25f;
 			_tileCount = new Vector2Int(
 				Mathf.Clamp(Mathf.CeilToInt(bounds.size.x / _tileSize), 1, 128),
 				Mathf.Clamp(Mathf.CeilToInt(bounds.size.z / _tileSize), 1, 128));
@@ -599,6 +644,9 @@ namespace EliotByte.PixelRender
 				var triangles = mesh.triangles;
 				var matrix = filter.transform.localToWorldMatrix;
 				var uvs = mesh.uv;
+				var normals = mesh.normals;
+				var colors = mesh.colors;
+				var normalMatrix = matrix.inverse.transpose;
 				objectIndex++;
 				weightList.Clear();
 				mesh.GetUVs(1, weightList);
@@ -636,11 +684,27 @@ namespace EliotByte.PixelRender
 
 					triangleData.Add(index);
 					triangleData.Add(objectIndex);
+
+					// Нормали вершин — для освещения по вершинам в квадах на рёбрах (без нормалей — нормаль грани).
+					for (int k = 0; k < 3; k++)
+					{
+						Vector3 n = normals.Length > 0 ? normalMatrix.MultiplyVector(normals[triangles[t + k]]) : normal;
+						// Нулевая нормаль — «вверх», как PixelSafeNormal в шейдере (иначе квады не совпадут с источником).
+						n = n.sqrMagnitude > 1e-12f ? n.normalized : normals.Length > 0 ? Vector3.up : normal;
+						triangleData.Add(n.x); triangleData.Add(n.y); triangleData.Add(n.z);
+					}
+
+					// Цвет первой вершины — перекраска текстуры (_VertexTint) в квадах, как flat-цвет в источнике.
+					Color color0 = colors.Length > 0 ? colors[triangles[t]] : Color.white;
+					triangleData.Add(color0.r); triangleData.Add(color0.g); triangleData.Add(color0.b);
 					(perTile[index] ??= new List<TileSample>()).Add(new TileSample { Position = center, TangentU = u, TangentV = v });
+					var tileOf = _tiles[index];
+					if (!tileOf.HasBounds) { tileOf.Bounds = new Bounds(a, Vector3.zero); tileOf.HasBounds = true; }
+					tileOf.Bounds.Encapsulate(a); tileOf.Bounds.Encapsulate(b); tileOf.Bounds.Encapsulate(c);
 				}
 			}
 
-			_triangleCount = triangleData.Count / 29;
+			_triangleCount = triangleData.Count / TriangleFloats;
 			_triangleBuffer?.Release();
 			_triangleBuffer = null;
 
@@ -690,11 +754,22 @@ namespace EliotByte.PixelRender
 		/// Для каждой точки — локальное отображение «экран запекания → текущий экран» на плоскости треугольника (2×2);
 		/// без искажения это единичная матрица (сдвиг не считается — клетки приклеены к поверхности).
 		/// </summary>
+		/// <summary>Отладка (PixelStabilityProbe): старое правило «запечено ребром» — тот же порог 0.3, что и для текущего кадра.</summary>
+		[System.NonSerialized] public bool DebugLegacyEdgeOnRebake;
+		private static bool _legacyEdgeOn;
+		/// <summary>Отладка (PixelStabilityProbe): старое правило — тайл без сэмплов на экране не меряется (ошибка 0).</summary>
+		[System.NonSerialized] public bool DebugLegacyOffscreenTiles;
+		private static bool _legacyOffscreen;
+
+		private static readonly Plane[] _frustum = new Plane[6];
+
 		private static float TileError(Tile tile, Matrix4x4 current, float cell, int width, int height)
 		{
 			float worst = 0f;
-
+			bool any = false;
 			float margin = cell * 2f;
+			TileSample nearest = default;
+			float nearestDistance = float.MaxValue;
 
 			foreach (var sample in tile.Samples)
 			{
@@ -702,35 +777,68 @@ namespace EliotByte.PixelRender
 					continue;
 
 				if (c0.x < -margin || c0.y < -margin || c0.x > width + margin || c0.y > height + margin)
+				{
+					float distance = Mathf.Max(Mathf.Max(-c0.x, c0.x - width), Mathf.Max(-c0.y, c0.y - height));
+					if (distance < nearestDistance) { nearestDistance = distance; nearest = sample; }
 					continue;
+				}
 
-				if (!ToPixels(tile.Bake, sample.Position, width, height, out var b0) ||
-				    !ToPixels(tile.Bake, sample.Position + sample.TangentU, width, height, out var bu) ||
-				    !ToPixels(tile.Bake, sample.Position + sample.TangentV, width, height, out var bv) ||
-				    !ToPixels(current, sample.Position + sample.TangentU, width, height, out var cu) ||
-				    !ToPixels(current, sample.Position + sample.TangentV, width, height, out var cv))
-					return float.MaxValue;
-
-				Vector2 b1 = bu - b0, b2 = bv - b0, c1 = cu - c0, c2 = cv - c0;
-				float det = b1.x * b2.y - b2.x * b1.y;
-
-				// Грань видна почти ребром (в запекании или сейчас) — клетки на ней вырождены, отображение неустойчиво.
-				float detC = c1.x * c2.y - c2.x * c1.y;
-
-				if (Mathf.Abs(det) < 0.3f * b1.magnitude * b2.magnitude || Mathf.Abs(detC) < 0.3f * c1.magnitude * c2.magnitude)
-					continue;
-
-				// A = C · B⁻¹
-				float i00 = b2.y / det, i01 = -b2.x / det, i10 = -b1.y / det, i11 = b1.x / det;
-				float a00 = c1.x * i00 + c2.x * i10 - 1f;
-				float a01 = c1.x * i01 + c2.x * i11;
-				float a10 = c1.y * i00 + c2.y * i10;
-				float a11 = c1.y * i01 + c2.y * i11 - 1f;
-				float error = cell * Mathf.Sqrt(a00 * a00 + a01 * a01 + a10 * a10 + a11 * a11);
+				any = true;
+				float error = SampleError(tile, sample, current, c0, cell, width, height);
+				if (error == float.MaxValue) return error;
 				worst = Mathf.Max(worst, error);
 			}
 
+			// Ни одного сэмпла на экране (их ~24 на тайл, по центрам треугольников), а сам тайл уже в кадре — край тайла
+			// выехал из-за экрана. Раньше ошибка была 0, и тайл показывал сетку, запечённую с совсем другого ракурса
+			// (клетки в разы крупнее, пока на экран не выедет его сэмпл; PixelStabilityProbe: «крупные клетки», path=orbit).
+			// Меряем по сэмплу, ближайшему к экрану.
+			if (!any && !_legacyOffscreen && nearestDistance < float.MaxValue && tile.HasBounds)
+			{
+				GeometryUtility.CalculateFrustumPlanes(current, _frustum);
+
+				if (GeometryUtility.TestPlanesAABB(_frustum, tile.Bounds) && ToPixels(current, nearest.Position, width, height, out var n0))
+					worst = SampleError(tile, nearest, current, n0, cell, width, height);
+			}
+
 			return worst;
+		}
+
+		private static float SampleError(Tile tile, TileSample sample, Matrix4x4 current, Vector2 c0, float cell, int width, int height)
+		{
+			if (!ToPixels(tile.Bake, sample.Position, width, height, out var b0) ||
+			    !ToPixels(tile.Bake, sample.Position + sample.TangentU, width, height, out var bu) ||
+			    !ToPixels(tile.Bake, sample.Position + sample.TangentV, width, height, out var bv) ||
+			    !ToPixels(current, sample.Position + sample.TangentU, width, height, out var cu) ||
+			    !ToPixels(current, sample.Position + sample.TangentV, width, height, out var cv))
+				return float.MaxValue;
+
+			Vector2 b1 = bu - b0, b2 = bv - b0, c1 = cu - c0, c2 = cv - c0;
+			float det = b1.x * b2.y - b2.x * b1.y;
+
+			// Грань видна почти ребром (в запекании или сейчас) — клетки на ней вырождены, отображение неустойчиво.
+			float detC = c1.x * c2.y - c2.x * c1.y;
+
+			// Сейчас ребром — оценивать нечего. Запечено ребром (или издалека, сзади), а сейчас видно нормально — клетки
+			// тайла растянуты на пол-экрана (плоский цвет без текстуры): перепечь.
+			// Запечено почти ребром — «бесконечная» ошибка только при вырожденном запекании (отображение не посчитать);
+			// иначе честная ошибка ниже. Раньше порог был тот же 0.3, что и для текущего кадра: грань около порога
+			// (0.29 в запекании, 0.31 сейчас) перепекала свой тайл — и соседей по Bake Group — почти каждый кадр, даже
+			// при одном повороте камеры и за сотни метров (PixelStabilityProbe: path=yaw).
+			float ratioC = Mathf.Abs(detC) / Mathf.Max(c1.magnitude * c2.magnitude, 1e-12f);
+			float ratioB = Mathf.Abs(det) / Mathf.Max(b1.magnitude * b2.magnitude, 1e-12f);
+			if (ratioC < 0.3f)
+				return 0f;
+			if (ratioB < (_legacyEdgeOn ? 0.3f : 0.1f))
+				return float.MaxValue;
+
+			// A = C · B⁻¹
+			float i00 = b2.y / det, i01 = -b2.x / det, i10 = -b1.y / det, i11 = b1.x / det;
+			float a00 = c1.x * i00 + c2.x * i10 - 1f;
+			float a01 = c1.x * i01 + c2.x * i11;
+			float a10 = c1.y * i00 + c2.y * i10;
+			float a11 = c1.y * i01 + c2.y * i11 - 1f;
+			return cell * Mathf.Sqrt(a00 * a00 + a01 * a01 + a10 * a10 + a11 * a11);
 		}
 
 		private void UpdateSurfaceBake(Matrix4x4 screenMatrix, int width, int height)
@@ -741,6 +849,9 @@ namespace EliotByte.PixelRender
 			float cell = CellSize(height);
 			bool all = DebugForceBake || !_surfaceBaked || !Mathf.Approximately(cell, _surfaceCell);
 			float worst = 0f;
+
+			_legacyEdgeOn = DebugLegacyEdgeOnRebake;
+			_legacyOffscreen = DebugLegacyOffscreenTiles;
 
 			foreach (var tile in _tiles)
 			{
@@ -826,8 +937,9 @@ namespace EliotByte.PixelRender
 			}
 
 			Shader.SetGlobalBuffer(EdgeCellsId, _edgeCellBuffer);
+			Shader.SetGlobalBuffer(TrianglesId, _triangleBuffer);
 			Shader.SetGlobalBuffer(EdgeCountId, _edgeCountBuffer);
-			Shader.SetGlobalVector(EdgeParamsId, new Vector4(EdgePadding, EdgeBias, MaxEdgeCells, 0f));
+			Shader.SetGlobalVector(EdgeParamsId, new Vector4(EdgePadding, EdgeBias, MaxEdgeCells, EdgePlaneCorners ? 1f : 0f));
 
 			// У каждого объекта свой материал квадов — копия его материала (текстуры, шахматка, свет).
 			for (int i = 0; i < _edgesMaterials.Count && i < _terrainFilters.Count; i++)
@@ -947,9 +1059,10 @@ namespace EliotByte.PixelRender
 
 			for (int i = 0; i < _tiles.Length; i++)
 			{
-				_bakeData[i] = _tiles[i].Bake;
-				_inverseData[i] = _tiles[i].Inverse;
-				_stampData[i] = _tiles[i].Stamp % 65536;
+				var tile = _tiles[i];
+				_bakeData[i] = tile.Bake;
+				_inverseData[i] = tile.Inverse;
+				_stampData[i] = tile.Stamp % 65536;
 			}
 
 			_bakeBuffer.SetData(_bakeData);

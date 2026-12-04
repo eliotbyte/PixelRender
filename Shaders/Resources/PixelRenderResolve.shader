@@ -173,6 +173,65 @@ Shader "EliotByte/PixelRender/Resolve"
 			// одна из четвертей клетки, порядок одинаковый для всех пикселей клетки). Точка ищется лучом камеры
 			// запекания, пересечённым с плоскостью треугольника; если попали на соседний треугольник (излом),
 			// повторяем с его плоскостью.
+			// Пиксель источника, чья грань владеет точкой point (её проекция — screen). Пиксель под проекцией решает по
+			// своему центру, а не по самой точке: у ребра полигона в одних кадрах это один треугольник, в других —
+			// соседний, и клетка мигает его цветом. Здесь из 2×2 ближайших пикселей берётся тот, на чьей стороне линии
+			// стыка двух плоскостей лежит сама точка (знак расстояния до плоскости соседа — как у точек своей грани).
+			float _PixelRenderOwnerOff;   // отладка (PixelStabilityProbe owneroff): старый выбор — пиксель под проекцией
+
+			Surface LoadOwner(float2 screen, Surface f, int tile, float2 cell, float2 offset, float region)
+			{
+				if (_PixelRenderOwnerOff > 0.5)
+					return f;
+
+				float3 q;
+
+				if (!TileCellPoint(tile, cell, offset, f.world, f.normal, q))
+					return f;
+
+				float2 base = floor(screen - 0.5);
+
+				[unroll]
+				for (int k = 0; k < 4; k++)
+				{
+					float2 at = base + float2(k & 1, k >> 1) + 0.5;
+
+					if (!OnScreen(at))
+						continue;
+
+					Surface g = Load(at);
+
+					if (!g.own || RegionOf(g.tile) != region)
+						continue;
+
+					// Та же плоскость — не сосед; другой объект (разрыв глубины) — не стык граней.
+					float gap = abs(dot(g.normal, f.world - g.world));
+					if (dot(g.normal, f.normal) > 0.9995 && gap < 0.01 * f.depth + 0.01)
+						continue;
+					if (abs(g.depth - f.depth) > 0.03 * f.depth + 0.1)
+						continue;
+
+					float sideF = dot(g.normal, f.world - g.world);   // где лежит своя грань относительно плоскости соседа
+					float sideQ = dot(g.normal, q - g.world);
+
+					if (abs(sideF) < 1e-5 || sideF * sideQ >= 0.0)
+						continue;   // точка на стороне своей грани
+
+					// Точка за линией стыка — у соседа. Проверяем симметрично: на плоскости соседа она на его стороне.
+					float3 qg;
+
+					if (!TileCellPoint(tile, cell, offset, g.world, g.normal, qg))
+						continue;
+
+					float sideG = dot(f.normal, g.world - f.world);
+
+					if (abs(sideG) > 1e-5 && sideG * dot(f.normal, qg - f.world) > 0.0)
+						return g;
+				}
+
+				return f;
+			}
+
 			bool CellColorAt(Surface s, float2 cell, float2 offset, out float3 color)
 			{
 				float3 planePoint = s.world;
@@ -195,6 +254,7 @@ Shader "EliotByte/PixelRender/Resolve"
 					if (!f.own || RegionOf(f.tile) != region)
 						return hit;
 
+					f = LoadOwner(screen, f, s.tile, cell, offset, region);
 					bool valid;
 
 					if (all(TileCellOf(s.tile, f.world, valid) == cell))

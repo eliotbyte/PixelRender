@@ -13,9 +13,24 @@ Shader "EliotByte/PixelRender/Source"
 		_LayerSkip ("Texel Skip Scale", Range(0, 2)) = 1.0
 		_LayerMaxStep ("Texel Skip Max Step", Range(1, 32)) = 16.0
 		[ToggleUI] _Layers ("Texture Layers (off — checker)", Float) = 1.0
+		[ToggleUI] _AtlasTiles ("Atlas Tiles (Layer 0 = tiled atlas, UV1 = element rect)", Float) = 0.0
+		[ToggleUI] _VertexTint ("Vertex Tint (цвет текстуры × цвет вершины: перекраска, например фасада)", Float) = 0.0
+		_PixelRenderOverlay ("Overlay Level (лежит поверх уровней ниже)", Range(0, 3)) = 0
+		[ToggleUI] _AtlasLayers ("Atlas Layers (слои — прямоугольники атласа _LayerRect0..3)", Float) = 0.0
+		_LayerRect0 ("Layer 0 Rect (атлас)", Vector) = (0, 0, 1, 1)
+		_LayerRect1 ("Layer 1 Rect (атлас)", Vector) = (0, 0, 1, 1)
+		_LayerRect2 ("Layer 2 Rect (атлас)", Vector) = (0, 0, 1, 1)
+		_LayerRect3 ("Layer 3 Rect (атлас)", Vector) = (0, 0, 1, 1)
 		_ColorA ("Checker Color A", Color) = (0.95, 0.95, 0.95, 1)
 		_ColorB ("Checker Color B", Color) = (0.08, 0.08, 0.08, 1)
 		_Checks ("Checker Cells Per UV (xy)", Vector) = (8, 8, 0, 0)
+
+		[Header(Emission (Atlas Tiles))]
+		_EmissionMap ("Emission Mask (G = glows; маска атласа бандла)", 2D) = "black" {}
+		_EmissionDark ("Emission: dark parts", Color) = (1.0, 0.38, 0.06, 1)
+		_EmissionBright ("Emission: bright parts", Color) = (1.0, 0.93, 0.5, 1)
+		_EmissionRange ("Emission: texture brightness range, linear (x min, y max)", Vector) = (0.03, 0.2, 0, 0)
+		_EmissionIntensity ("Emission Intensity", Range(0, 4)) = 1.4
 
 		[Header(Lighting)]
 		[ToggleUI] _Lit ("Enable Lighting", Float) = 1.0
@@ -41,10 +56,14 @@ Shader "EliotByte/PixelRender/Source"
 			#pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
 			#pragma multi_compile_fog
 			#pragma multi_compile_instancing
+			#pragma multi_compile _ _ADDITIONAL_LIGHTS_VERTEX _ADDITIONAL_LIGHTS
+			#pragma multi_compile _ _CLUSTER_LIGHT_LOOP
 
 			#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
 			#include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 			#include "PixelRenderTiles.hlsl"
+			#include "PixelRenderMips.hlsl"
+			#include "PixelRenderLighting.hlsl"
 
 			CBUFFER_START(UnityPerMaterial)
 				float _LayerTiling;
@@ -58,14 +77,43 @@ Shader "EliotByte/PixelRender/Source"
 				float _Wrap;
 				float4 _Layer0_TexelSize;
 				float _Layers;
+				float _AtlasTiles;
+				float _PixelRenderOverlay;
+				float _VertexTint;
+				float _AtlasLayers;
+				float4 _LayerRect0;
+				float4 _LayerRect1;
+				float4 _LayerRect2;
+				float4 _LayerRect3;
 				half4 _ColorA;
 				half4 _ColorB;
 				float4 _Checks;
+				half4 _EmissionDark;
+				half4 _EmissionBright;
+				float4 _EmissionRange;
+				half _EmissionIntensity;
 			CBUFFER_END
 
 			// Глобальные переменные от PixelRenderManager (тайлы и клетка — в PixelRenderTiles.hlsl)
 			float _PixelRenderSourcePass;
 			float _PixelRenderDebugFaces;   // отладка: каждый треугольник своим оттенком серого (разрезы клеток видно сразу)
+
+			// Свечение (режим Atlas Tiles): маска G — что светится, градиент по яркости текстуры от _EmissionDark к
+			// _EmissionBright, не зависит от освещения. Глобальный _PixelRenderEmission (0..1) — сколько светится сейчас
+			// (например, ночь); не задан — 0, свечения нет.
+			TEXTURE2D(_EmissionMap);
+			float _PixelRenderEmission;
+
+			half3 PixelEmission(half3 color, half3 albedo, half mask)
+			{
+				half k = saturate(mask * _PixelRenderEmission);
+				if (k <= 0.0h)
+					return color;
+				half lum = dot(albedo, half3(0.299h, 0.587h, 0.114h));
+				half t = saturate((lum - _EmissionRange.x) / max(_EmissionRange.y - _EmissionRange.x, 1e-3h));
+				t = t * t * (3.0h - 2.0h * t);
+				return lerp(color, lerp(_EmissionDark.rgb, _EmissionBright.rgb, t) * _EmissionIntensity, k);
+			}
 
 			TEXTURE2D(_Layer0);
 			TEXTURE2D(_Layer1);
@@ -79,6 +127,7 @@ Shader "EliotByte/PixelRender/Source"
 				float3 normalOS : NORMAL;
 				float2 uv : TEXCOORD0;
 				float4 weights : TEXCOORD1;
+				half4 color : COLOR;
 				UNITY_VERTEX_INPUT_INSTANCE_ID
 			};
 
@@ -89,6 +138,9 @@ Shader "EliotByte/PixelRender/Source"
 				float3 normalWS : TEXCOORD1;
 				float2 uv : TEXCOORD2;
 				float4 weights : TEXCOORD3;
+				nointerpolation half3 tint : TEXCOORD4;
+				float3 vertexSun : TEXCOORD5;    // режим «по вершинам»: солнце × N·L в вершине (без тени)
+				float3 vertexRest : TEXCOORD6;   // …окружение, дополнительные источники, виртуальные лампы
 			};
 
 			half LayerLuminance(half3 c) { return dot(c, half3(0.299h, 0.587h, 0.114h)); }
@@ -107,13 +159,33 @@ Shader "EliotByte/PixelRender/Source"
 				return oct;
 			}
 
-			half3 LayerAlbedo(float2 uv, float4 weights)
+			// level — уровень мипа (пиксельные мипы, PixelRenderMips.hlsl); 0 — исходная текстура.
+			half3 LayerAlbedo(float2 uv, float4 weights, float level)
 			{
 				uv /= max(_LayerTiling, 1e-4);
-				half3 c0 = SAMPLE_TEXTURE2D_LOD(_Layer0, sampler_point_repeat, uv, 0).rgb;
-				half3 c1 = SAMPLE_TEXTURE2D_LOD(_Layer1, sampler_point_repeat, uv, 0).rgb;
-				half3 c2 = SAMPLE_TEXTURE2D_LOD(_Layer2, sampler_point_repeat, uv, 0).rgb;
-				half3 c3 = SAMPLE_TEXTURE2D_LOD(_Layer3, sampler_point_repeat, uv, 0).rgb;
+				half3 c0 = SAMPLE_TEXTURE2D_LOD(_Layer0, sampler_point_repeat, uv, level).rgb;
+				half3 c1 = SAMPLE_TEXTURE2D_LOD(_Layer1, sampler_point_repeat, uv, level).rgb;
+				half3 c2 = SAMPLE_TEXTURE2D_LOD(_Layer2, sampler_point_repeat, uv, level).rgb;
+				half3 c3 = SAMPLE_TEXTURE2D_LOD(_Layer3, sampler_point_repeat, uv, level).rgb;
+
+				float4 w = saturate(weights);
+				w = dot(w, float4(1, 1, 1, 1)) < 1e-3 ? float4(1, 0, 0, 0) : w;
+				float4 lum = float4(LayerLuminance(c0), LayerLuminance(c1), LayerLuminance(c2), LayerLuminance(c3));
+				w *= lerp(1.0, saturate(lum * 2.0), _LayerNoise);
+				w = pow(max(w, 1e-5), _LayerSharpness);
+				w /= max(dot(w, float4(1, 1, 1, 1)), 1e-5);
+				return c0 * w.x + c1 * w.y + c2 * w.z + c3 * w.w;
+			}
+
+			// Слои из тайлящегося атласа: у слоя i свой прямоугольник _LayerRect{i} (пишет упаковщик бандла по привязкам),
+			// текстуры слоёв — один атлас (размер — _Layer0_TexelSize). uv — UV поверхности / тайлинг (1 = повтор).
+			half3 LayerAlbedoAtlas(float2 uv, float4 weights, float level)
+			{
+				float2 atlasSize = _Layer0_TexelSize.z > 0 ? _Layer0_TexelSize.zw : float2(64, 64);
+				half3 c0 = SAMPLE_TEXTURE2D_LOD(_Layer0, sampler_point_repeat, PixelAtlasTileUv(uv, _LayerRect0, atlasSize, level), level).rgb;
+				half3 c1 = SAMPLE_TEXTURE2D_LOD(_Layer1, sampler_point_repeat, PixelAtlasTileUv(uv, _LayerRect1, atlasSize, level), level).rgb;
+				half3 c2 = SAMPLE_TEXTURE2D_LOD(_Layer2, sampler_point_repeat, PixelAtlasTileUv(uv, _LayerRect2, atlasSize, level), level).rgb;
+				half3 c3 = SAMPLE_TEXTURE2D_LOD(_Layer3, sampler_point_repeat, PixelAtlasTileUv(uv, _LayerRect3, atlasSize, level), level).rgb;
 
 				float4 w = saturate(weights);
 				w = dot(w, float4(1, 1, 1, 1)) < 1e-3 ? float4(1, 0, 0, 0) : w;
@@ -133,6 +205,17 @@ Shader "EliotByte/PixelRender/Source"
 				output.normalWS = TransformObjectToWorldNormal(input.normalOS);
 				output.uv = input.uv;
 				output.weights = input.weights;
+				output.tint = _VertexTint > 0.5 ? input.color.rgb : half3(1.0h, 1.0h, 1.0h);
+				output.vertexSun = 0.0;
+				output.vertexRest = 0.0;
+				if (_Lit > 0.5 && PixelVertexLighting())
+				{
+					// Освещение по вершинам (PS1): та же формула, что попиксельно, но в вершине; квады на рёбрах считают
+					// его в вершинах своего треугольника и интерполируют так же (PixelRenderEdges.shader).
+					PixelLighting lighting = PixelLightingAt(output.positionWS, PixelSafeNormal(output.normalWS), PixelScreenUv(output.positionWS), _Wrap, _AmbientStrength);
+					output.vertexSun = lighting.sun * lerp(1.0, PixelShadowAt(output.positionWS, PixelSafeNormal(output.normalWS)), _ShadowStrength);
+					output.vertexRest = lighting.rest;
+				}
 				return output;
 			}
 
@@ -204,6 +287,10 @@ Shader "EliotByte/PixelRender/Source"
 
 				float2 centerUv = input.uv + uvX * toCenter.x + uvY * toCenter.y;
 				float4 centerWeights = input.weights + ddx(input.weights) * toCenter.x + ddy(input.weights) * toCenter.y;
+				// Режим «по вершинам»: освещение вершин, продолженное по плоскости треугольника в центр клетки (здесь, до
+				// ветвлений и clip, — производные в однородном потоке).
+				float3 centerVertexSun = input.vertexSun + ddx(input.vertexSun) * toCenter.x + ddy(input.vertexSun) * toCenter.y;
+				float3 centerVertexRest = input.vertexRest + ddx(input.vertexRest) * toCenter.x + ddy(input.vertexRest) * toCenter.y;
 				float2 texelsPerUv = (_Layer0_TexelSize.z > 0 ? _Layer0_TexelSize.zw : float2(64, 64)) / max(_LayerTiling, 1e-4);
 				float2 uvU = uvX * alongU.x + uvY * alongU.y;
 				float2 uvV = uvX * alongV.x + uvY * alongV.y;
@@ -221,9 +308,65 @@ Shader "EliotByte/PixelRender/Source"
 				float2 skipStep = clamp(floor(cellTexels * max(_LayerSkip, 1.0)), 1.0, max(_LayerMaxStep, 16.0));
 				float2 texel = floor(floor(centerUv * texelsPerUv) / skipStep) * skipStep + 0.5;
 				half3 albedo;
+				half emission = 0.0h;
 
-				if (_Layers > 0.5)
-					albedo = LayerAlbedo(texel / texelsPerUv, centerWeights);
+				if (_Layers > 0.5 && _AtlasTiles > 0.5)
+				{
+					// Тайлящийся атлас: элемент — UV1 (rect), повтор внутри элемента, вырез по альфе.
+					float4 rect = centerWeights;
+					float2 atlasSize = _Layer0_TexelSize.z > 0 ? _Layer0_TexelSize.zw : float2(64, 64);
+					float2 elementSize = PixelAtlasElementSize(rect, atlasSize);
+					float tiling = max(_LayerTiling, 1e-4);
+					float2 elementTexelsPerUv = elementSize / tiling;
+					float2 elementCell = max(abs(uvU), abs(uvV)) * elementTexelsPerUv;
+					if (dot(elementCell, elementCell) < 1e-4)
+						elementCell = max(abs(uvX), abs(uvY)) * cellPixels * elementTexelsPerUv;
+					PixelMip mip;
+					mip.cascade = 0;
+					mip.level = PixelAtlasLegacyLevel(max(elementCell.x, elementCell.y) * max(_LayerSkip, 1.0), elementSize);
+					if (PixelMipsEnabled())
+					{
+						float density = PixelMipDensity(positionX, positionY, uvX, uvY, elementTexelsPerUv);
+						mip = PixelMipSelect(distance(cell.center, _WorldSpaceCameraPos), density, max(elementCell.x, elementCell.y), elementSize);
+					}
+					float2 tileUv = PixelAtlasTileUv(centerUv / tiling, rect, atlasSize, mip.level);
+					half4 atlas = SAMPLE_TEXTURE2D_LOD(_Layer0, sampler_point_repeat, tileUv, mip.level);
+					clip(atlas.a - 0.5);
+					albedo = PixelMipDebug(atlas.rgb, mip);
+					emission = SAMPLE_TEXTURE2D_LOD(_EmissionMap, sampler_point_repeat, tileUv, mip.level).g;
+				}
+				else if (_Layers > 0.5 && _AtlasLayers > 0.5)
+				{
+					// Слои из атласа: прямоугольники — в материале (_LayerRect0..3), уровень — по слою 0.
+					float2 atlasSize = _Layer0_TexelSize.z > 0 ? _Layer0_TexelSize.zw : float2(64, 64);
+					float2 elementSize = PixelAtlasElementSize(_LayerRect0, atlasSize);
+					float tiling = max(_LayerTiling, 1e-4);
+					float2 elementTexelsPerUv = elementSize / tiling;
+					float2 elementCell = max(abs(uvU), abs(uvV)) * elementTexelsPerUv;
+					if (dot(elementCell, elementCell) < 1e-4)
+						elementCell = max(abs(uvX), abs(uvY)) * cellPixels * elementTexelsPerUv;
+					PixelMip mip;
+					mip.cascade = 0;
+					mip.level = PixelAtlasLegacyLevel(max(elementCell.x, elementCell.y) * max(_LayerSkip, 1.0), elementSize);
+					if (PixelMipsEnabled())
+					{
+						float density = PixelMipDensity(positionX, positionY, uvX, uvY, elementTexelsPerUv);
+						mip = PixelMipSelect(distance(cell.center, _WorldSpaceCameraPos), density, max(elementCell.x, elementCell.y), elementSize);
+					}
+					albedo = PixelMipDebug(LayerAlbedoAtlas(centerUv / tiling, centerWeights, mip.level), mip);
+				}
+				else if (_Layers > 0.5 && PixelMipsEnabled())
+				{
+					// Пиксельные мипы: уровень — по каскадам расстояния и плотности поверхности в мире.
+					float2 textureSize = _Layer0_TexelSize.z > 0 ? _Layer0_TexelSize.zw : float2(64, 64);
+					float tiling = max(_LayerTiling, 1e-4);
+					float density = PixelMipDensity(positionX, positionY, uvX, uvY, texelsPerUv);
+					PixelMip mip = PixelMipSelect(distance(cell.center, _WorldSpaceCameraPos), density, max(cellTexels.x, cellTexels.y), textureSize);
+					float2 mipUv = PixelMipTexelUv(centerUv / tiling, textureSize, mip.level);
+					albedo = PixelMipDebug(LayerAlbedo(mipUv * tiling, centerWeights, mip.level), mip);
+				}
+				else if (_Layers > 0.5)
+					albedo = LayerAlbedo(texel / texelsPerUv, centerWeights, 0);
 				else
 				{
 					// Шахматка (как в пакете): большинство из 4×4 точек клетки, ничья — по центру.
@@ -246,31 +389,36 @@ Shader "EliotByte/PixelRender/Source"
 					albedo = lerp(_ColorA.rgb, _ColorB.rgb, dark);
 				}
 
+				albedo *= input.tint;
 				half3 color = albedo;
 
 				if (_Lit > 0.5)
 				{
 					half3 normal = normalize(input.normalWS);
 					Light light = GetMainLight(TransformWorldToShadowCoord(cell.center));
-					half ndotl = saturate((dot(normal, light.direction) + _Wrap) / (1.0h + _Wrap));
-					half shadow = lerp(1.0h, light.shadowAttenuation, _ShadowStrength);
-					color = albedo * (light.color * ndotl * shadow + SampleSH(normal) * _AmbientStrength);
+					half shadow = PixelVertexLighting() ? 1.0h : lerp(1.0h, light.shadowAttenuation, _ShadowStrength);   // по вершинам — тень уже в vertexSun
+					PixelLighting lighting;
+					if (PixelVertexLighting())
+					{
+						lighting.sun = centerVertexSun;
+						lighting.rest = centerVertexRest;
+					}
+					else
+						lighting = PixelLightingAt(cell.center, normal, GetNormalizedScreenSpaceUV(input.positionCS), _Wrap, _AmbientStrength);
+					color = albedo * PixelLightingCombine(lighting, shadow);
 				}
+				color = PixelEmission(color, albedo, emission);
 				color = MixFog(color, ComputeFogFactorZ0ToFar(max(-TransformWorldToView(cell.center).z, 0.0)));
 
 				if (_PixelRenderDebugFaces > 0.5)
-				{
-					uint h = primitive * 2654435761u;
-					h ^= h >> 15;
-					color = (float((h >> 8) & 255u) / 255.0) * float3(1, 1, 1);
-				}
+					color = PixelFaceShade(faceNormal, input.positionWS, _WorldSpaceCameraPos) * float3(1, 1, 1);
 
 				float eyeDepth = max(-TransformWorldToView(input.positionWS).z, 0.0);
 				color = saturate(color);
 				float2 octNormal = OctEncode(faceNormal);
 				return float4(
 					PackHalf2(color.r, color.g),
-					PackHalf2(color.b, tile + 1.0),
+					PackHalf2(color.b, EncodeTileLevel(tile, _PixelRenderOverlay)),
 					PackHalf2(octNormal.x, octNormal.y),
 					eyeDepth
 				);
@@ -282,14 +430,72 @@ Shader "EliotByte/PixelRender/Source"
 					return SurfaceFrag(input, primitive);
 
 				half3 color;
+				half emission = 0.0h;
 
-				if (_Layers > 0.5)
-					color = LayerAlbedo(input.uv, input.weights);
+				if (_Layers > 0.5 && _AtlasTiles > 0.5)
+				{
+					// Тайлящийся атлас (обычный рендер): элемент — UV1 (rect).
+					float2 atlasSize = _Layer0_TexelSize.z > 0 ? _Layer0_TexelSize.zw : float2(64, 64);
+					float2 elementSize = PixelAtlasElementSize(input.weights, atlasSize);
+					float tiling = max(_LayerTiling, 1e-4);
+					float2 elementTexelsPerUv = elementSize / tiling;
+					float2 uvX = ddx(input.uv), uvY = ddy(input.uv);
+					float2 pixelTexels = max(abs(uvX), abs(uvY)) * elementTexelsPerUv;
+					PixelMip mip;
+					mip.cascade = 0;
+					mip.level = PixelAtlasLegacyLevel(max(pixelTexels.x, pixelTexels.y), elementSize);
+					if (PixelMipsEnabled())
+					{
+						float density = PixelMipDensity(ddx(input.positionWS), ddy(input.positionWS), uvX, uvY, elementTexelsPerUv);
+						mip = PixelMipSelect(distance(input.positionWS, _WorldSpaceCameraPos), density, max(pixelTexels.x, pixelTexels.y), elementSize);
+					}
+					float2 tileUv = PixelAtlasTileUv(input.uv / tiling, input.weights, atlasSize, mip.level);
+					half4 atlas = SAMPLE_TEXTURE2D_LOD(_Layer0, sampler_point_repeat, tileUv, mip.level);
+					clip(atlas.a - 0.5);
+					color = PixelMipDebug(atlas.rgb, mip);
+					emission = SAMPLE_TEXTURE2D_LOD(_EmissionMap, sampler_point_repeat, tileUv, mip.level).g;
+				}
+				else if (_Layers > 0.5 && _AtlasLayers > 0.5)
+				{
+					// Слои из атласа (обычный рендер).
+					float2 atlasSize = _Layer0_TexelSize.z > 0 ? _Layer0_TexelSize.zw : float2(64, 64);
+					float2 elementSize = PixelAtlasElementSize(_LayerRect0, atlasSize);
+					float tiling = max(_LayerTiling, 1e-4);
+					float2 elementTexelsPerUv = elementSize / tiling;
+					float2 uvX = ddx(input.uv), uvY = ddy(input.uv);
+					float2 pixelTexels = max(abs(uvX), abs(uvY)) * elementTexelsPerUv;
+					PixelMip mip;
+					mip.cascade = 0;
+					mip.level = PixelAtlasLegacyLevel(max(pixelTexels.x, pixelTexels.y), elementSize);
+					if (PixelMipsEnabled())
+					{
+						float density = PixelMipDensity(ddx(input.positionWS), ddy(input.positionWS), uvX, uvY, elementTexelsPerUv);
+						mip = PixelMipSelect(distance(input.positionWS, _WorldSpaceCameraPos), density, max(pixelTexels.x, pixelTexels.y), elementSize);
+					}
+					color = PixelMipDebug(LayerAlbedoAtlas(input.uv / tiling, input.weights, mip.level), mip);
+				}
+				else if (_Layers > 0.5 && PixelMipsEnabled())
+				{
+					// Обычный рендер (F8): пиксель экрана = клетка, тот же выбор мипа.
+					float2 textureSize = _Layer0_TexelSize.z > 0 ? _Layer0_TexelSize.zw : float2(64, 64);
+					float tiling = max(_LayerTiling, 1e-4);
+					float2 texelsPerUv = textureSize / tiling;
+					float2 uvX = ddx(input.uv), uvY = ddy(input.uv);
+					float density = PixelMipDensity(ddx(input.positionWS), ddy(input.positionWS), uvX, uvY, texelsPerUv);
+					float2 pixelTexels = max(abs(uvX), abs(uvY)) * texelsPerUv;
+					PixelMip mip = PixelMipSelect(distance(input.positionWS, _WorldSpaceCameraPos), density, max(pixelTexels.x, pixelTexels.y), textureSize);
+					float2 mipUv = PixelMipTexelUv(input.uv / tiling, textureSize, mip.level);
+					color = PixelMipDebug(LayerAlbedo(mipUv * tiling, input.weights, mip.level), mip);
+				}
+				else if (_Layers > 0.5)
+					color = LayerAlbedo(input.uv, input.weights, 0);
 				else
 				{
 					float2 checkCell = floor(input.uv * _Checks.xy);
 					color = lerp(_ColorA.rgb, _ColorB.rgb, fmod(abs(checkCell.x + checkCell.y), 2.0));
 				}
+				color *= input.tint;
+				half3 baseAlbedo = color;
 				if (_Lit > 0.5)
 				{
 					float3 positionX = ddx(input.positionWS);
@@ -299,10 +505,18 @@ Shader "EliotByte/PixelRender/Source"
 					faceNormal *= dot(faceNormal, input.normalWS) < 0.0 ? -1.0 : 1.0;
 
 					Light light = GetMainLight(TransformWorldToShadowCoord(input.positionWS));
-					half ndotl = saturate((dot(faceNormal, light.direction) + _Wrap) / (1.0h + _Wrap));
-					half shadow = lerp(1.0h, light.shadowAttenuation, _ShadowStrength);
-					color = color * (light.color * ndotl * shadow + SampleSH(faceNormal) * _AmbientStrength);
+					half shadow = PixelVertexLighting() ? 1.0h : lerp(1.0h, light.shadowAttenuation, _ShadowStrength);   // по вершинам — тень уже в vertexSun
+					PixelLighting lighting;
+					if (PixelVertexLighting())
+					{
+						lighting.sun = input.vertexSun;
+						lighting.rest = input.vertexRest;
+					}
+					else
+						lighting = PixelLightingAt(input.positionWS, faceNormal, GetNormalizedScreenSpaceUV(input.positionCS), _Wrap, _AmbientStrength);
+					color = color * PixelLightingCombine(lighting, shadow);
 				}
+				color = PixelEmission(color, baseAlbedo, emission);
 				color = MixFog(color, ComputeFogFactorZ0ToFar(max(-TransformWorldToView(input.positionWS).z, 0.0)));
 				return float4(color, 1.0);
 			}
